@@ -4834,13 +4834,18 @@ async def async_main():
         logger.exception("Torob feed routes could not be registered")
 
     runner = web.AppRunner(web_app)
-    site = web.TCPSite(runner, "0.0.0.0", port)
     runner_started = False
     app_initialized = False
     app_started = False
+    site = None
+
     try:
+        # AppRunner.setup() must complete before TCPSite is constructed.
+        # aiohttp raises RuntimeError otherwise: "Call runner.setup() before making a site".
         await runner.setup()
         runner_started = True
+
+        site = web.TCPSite(runner, "0.0.0.0", port)
         await app.initialize()
         app_initialized = True
         await app.start()
