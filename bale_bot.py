@@ -2443,7 +2443,7 @@ async def show_admin_channel(api,chat_id,mid=None):
 
 async def channel_build_text(kind):
     now=datetime.now(IRAN_TZ)
-    saved=meta_get(f"bale_channel_message_{kind}") or CHANNEL_DEFAULTS[kind]
+    saved=await asyncio.to_thread(meta_get, f"bale_channel_message_{kind}") or CHANNEL_DEFAULTS[kind]
     if kind=="night": return f"🌙 <b>شب بخیر</b>\n📅 {format_iran_jalali_fa(now,False)}\n\n{escape(saved)}"
     text=["☀️ <b>صبح بخیر!</b>",f"📅 {format_iran_jalali_fa(now,False)}","",escape(saved)]
     try:
@@ -2478,8 +2478,8 @@ async def channel_post(api,kind,chat_id=None):
         result=await api.call("sendMessage",{"chat_id":BALE_CHANNEL_ID,"text":text,"parse_mode":"HTML","disable_notification":True})
         mid=(result or {}).get("message_id") if isinstance(result,dict) else None
         now=datetime.now(IRAN_TZ).strftime("%Y-%m-%d %H:%M")
-        meta_set(f"bale_channel_last_{kind}",now)
-        if mid: meta_set(f"bale_channel_post_id_{kind}",mid)
+        await asyncio.to_thread(meta_set, f"bale_channel_last_{kind}", now)
+        if mid: await asyncio.to_thread(meta_set, f"bale_channel_post_id_{kind}", mid)
         return True,f"پست {'صبح' if kind=='morning' else 'شب'} با موفقیت ارسال شد."
     except Exception as e:
         log.exception("Bale channel post failed")
@@ -2491,13 +2491,16 @@ async def channel_scheduler(api):
     while True:
         try:
             now=datetime.now(IRAN_TZ); minute=now.strftime("%Y-%m-%d %H:%M")
-            if minute!=last_minute and channel_enabled() and BALE_CHANNEL_ID:
+            enabled = await asyncio.to_thread(channel_enabled) if minute != last_minute else False
+            if minute!=last_minute and enabled and BALE_CHANNEL_ID:
                 for kind in ("morning","night"):
-                    if now.strftime("%H:%M")==channel_time(kind):
+                    scheduled_time = await asyncio.to_thread(channel_time, kind)
+                    if now.strftime("%H:%M")==scheduled_time:
                         marker=f"bale_channel_sent_date_{kind}"
-                        if meta_get(marker)!=now.strftime("%Y-%m-%d"):
+                        sent_date = await asyncio.to_thread(meta_get, marker)
+                        if sent_date!=now.strftime("%Y-%m-%d"):
                             ok,note=await channel_post(api,kind)
-                            if ok: meta_set(marker,now.strftime("%Y-%m-%d"))
+                            if ok: await asyncio.to_thread(meta_set, marker, now.strftime("%Y-%m-%d"))
                             else: log.error("Scheduled Bale channel post failed: %s",note)
                 last_minute=minute
         except asyncio.CancelledError: raise

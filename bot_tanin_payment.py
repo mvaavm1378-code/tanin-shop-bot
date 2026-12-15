@@ -82,6 +82,9 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# HTTPX request logs can include Telegram Bot API URLs containing the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # منطقه زمانی رسمی ربات برای ثبت و نمایش زمان‌ها
 IRAN_TZ = ZoneInfo("Asia/Tehran")
@@ -1634,94 +1637,94 @@ def queue_pending_request_sms(conn, pending_id, full_name, phone, items_summary)
     return customer_ok, admin_ok
 
 
+def _create_pending_payment_db(user_id, username, full_name, phone, address, gender):
+    """Run the complete pending-payment DB unit of work off the event loop."""
+    conn = get_conn()
+    try:
+        now = iran_now_naive().strftime("%Y-%m-%d %H:%M")
+        with conn.transaction():
+            conn.execute(
+                "UPDATE customers SET phone=%s, gender=%s, full_name=%s, username=%s, last_seen=%s WHERE user_id=%s",
+                (phone, gender, full_name, username, now, user_id),
+            )
+            loyalty_customer_id = ensure_platform_account(conn, "telegram", user_id, full_name)
+            is_wholesaler = customer_is_wholesaler(conn, "telegram", user_id)
+            rows = conn.execute(
+                """SELECT products.id AS product_id, products.name,
+                          CASE WHEN %s AND COALESCE(products.wholesale_price,0)>0 THEN products.wholesale_price ELSE products.price END AS price,
+                          cart_items.qty, products.pack_info
+                   FROM cart_items JOIN products ON cart_items.product_id = products.id
+                   WHERE cart_items.user_id=%s AND products.active=TRUE
+                   ORDER BY cart_items.id""",
+                (is_wholesaler, user_id),
+            ).fetchall()
+            if not rows:
+                return {"status": "empty_cart"}
+
+            total = sum(r["price"] * r["qty"] for r in rows)
+            summary = "\n".join(
+                f"{r['name']}" + (f" ({r['pack_info']})" if r["pack_info"] else "") + f" × {r['qty']}"
+                for r in rows
+            )
+            pending = conn.execute(
+                """SELECT * FROM pending_payments WHERE user_id=%s AND platform='telegram'
+                   AND payment_status IN ('در انتظار رسید','در انتظار بررسی')
+                   ORDER BY id DESC LIMIT 1 FOR UPDATE""",
+                (user_id,),
+            ).fetchone()
+            if pending:
+                pending_data = dict(pending)
+                if pending["payment_status"] == "در انتظار رسید":
+                    conn.execute(
+                        """UPDATE pending_payments
+                           SET full_name=%s, phone=%s, address=%s, items_summary=%s, total_price=%s,
+                               platform='telegram', loyalty_customer_id=%s
+                           WHERE id=%s AND payment_status='در انتظار رسید'""",
+                        (full_name, phone, address, summary, total, loyalty_customer_id, pending["id"]),
+                    )
+                    pending_data.update(full_name=full_name, phone=phone, address=address,
+                                        items_summary=summary, total_price=total)
+                queue_pending_request_sms(conn, pending["id"], pending_data.get("full_name"),
+                                          pending_data.get("phone"), pending_data.get("items_summary"))
+                return {"status": "existing", "pending": pending_data}
+
+            cur = conn.execute(
+                """INSERT INTO pending_payments
+                   (user_id, full_name, phone, address, items_summary, total_price, created_at, platform, loyalty_customer_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'telegram', %s)
+                   RETURNING id""",
+                (user_id, full_name, phone, address, summary, total, now, loyalty_customer_id),
+            )
+            pending_id = cur.fetchone()["id"]
+            queue_pending_request_sms(conn, pending_id, full_name, phone, summary)
+            return {"status": "created", "pending": {
+                "id": pending_id, "total_price": total, "payment_status": "در انتظار رسید"
+            }}
+    finally:
+        conn.close()
+
+
 async def create_pending_payment(message, context, user=None):
     user_id = message.chat_id
     username = (user.username if user is not None else message.from_user.username) or ""
-    conn = get_conn()
-    now = iran_now_naive().strftime("%Y-%m-%d %H:%M")
-    full_name = context.user_data["full_name"].strip()
-    phone = context.user_data["phone"].strip()
-    address = context.user_data["address"].strip()
-    gender = context.user_data["gender"]
-    conn.execute(
-        "UPDATE customers SET phone=%s, gender=%s, full_name=%s, username=%s, last_seen=%s WHERE user_id=%s",
-        (phone, gender, full_name, username, now, user_id),
+    # All PostgreSQL work (including SMS-outbox writes) runs as one bounded unit
+    # in a worker thread; no connection or cursor is shared with the event loop.
+    result = await asyncio.to_thread(
+        _create_pending_payment_db,
+        user_id, username,
+        context.user_data["full_name"].strip(),
+        context.user_data["phone"].strip(),
+        context.user_data["address"].strip(),
+        context.user_data["gender"],
     )
-    with conn.transaction():
-        loyalty_customer_id = ensure_platform_account(conn, "telegram", user_id, full_name)
-    is_wholesaler = customer_is_wholesaler(conn, "telegram", user_id)
-    rows = conn.execute(
-        """SELECT products.id AS product_id, products.name,
-                  CASE WHEN %s AND COALESCE(products.wholesale_price,0)>0 THEN products.wholesale_price ELSE products.price END AS price,
-                  cart_items.qty, products.pack_info
-           FROM cart_items JOIN products ON cart_items.product_id = products.id
-           WHERE cart_items.user_id=%s AND products.active=TRUE""", (is_wholesaler, user_id)
-    ).fetchall()
-    if not rows:
-        conn.close()
-        await message.reply_text("🛒 سبد خریدت خالی شده. دوباره محصولاتت رو انتخاب کن.", reply_markup=main_menu_keyboard(user_id))
+    if result["status"] == "empty_cart":
+        await message.reply_text("🛒 سبد خریدت خالی شده. دوباره محصولاتت رو انتخاب کن.",
+                                 reply_markup=main_menu_keyboard(user_id))
         return ConversationHandler.END
 
-    total = sum(r["price"] * r["qty"] for r in rows)
-    summary = "\n".join(
-        f"{r['name']}" + (f" ({r['pack_info']})" if r['pack_info'] else "") + f" × {r['qty']}"
-        for r in rows
-    )
-    # فقط یک پرداخت باز برای هر مشتری؛ اگر قبلی هنوز منتظر رسید/بررسی است همان را نشان می‌دهیم.
-    pending = conn.execute(
-        """SELECT * FROM pending_payments WHERE user_id=%s AND platform='telegram'
-           AND payment_status IN ('در انتظار رسید','در انتظار بررسی')
-           ORDER BY id DESC LIMIT 1""", (user_id,)
-    ).fetchone()
-    if pending:
-        pending_data = dict(pending)
-        if pending["payment_status"] == "در انتظار رسید":
-            # هنوز رسیدی ارسال نشده؛ اطلاعات و مبلغ را با سبد فعلی هماهنگ می‌کنیم.
-            conn.execute(
-                """UPDATE pending_payments
-                   SET full_name=%s, phone=%s, address=%s, items_summary=%s, total_price=%s,
-                       platform='telegram', loyalty_customer_id=%s
-                   WHERE id=%s AND payment_status='در انتظار رسید'""",
-                (full_name, phone, address, summary, total, loyalty_customer_id, pending["id"]),
-            )
-            pending_data.update(
-                full_name=full_name, phone=phone, address=address,
-                items_summary=summary, total_price=total,
-            )
-        # Queue once per pending request; idempotency keys prevent duplicates on re-entry.
-        queue_pending_request_sms(
-            conn, pending["id"], pending_data.get("full_name"),
-            pending_data.get("phone"), pending_data.get("items_summary"),
-        )
-        conn.commit()
-        conn.close()
-        pending = pending_data
-        for key in ("full_name", "phone", "address", "gender"):
-            context.user_data.pop(key, None)
-        await show_payment_instructions(message, pending)
-        return ConversationHandler.END
-
-    cur = conn.execute(
-        """INSERT INTO pending_payments
-           (user_id, full_name, phone, address, items_summary, total_price, created_at, platform, loyalty_customer_id)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, 'telegram', %s)
-           RETURNING id""",
-        (user_id, full_name, phone, address, summary, total, now, loyalty_customer_id),
-    )
-    pending_id = cur.fetchone()["id"]
-    # Queue both approved request-notice patterns immediately after request creation.
-    queue_pending_request_sms(conn, pending_id, full_name, phone, summary)
-    conn.commit()
-    conn.close()
-
-    context.user_data.pop("full_name", None)
-    context.user_data.pop("phone", None)
-    context.user_data.pop("address", None)
-    context.user_data.pop("gender", None)
-
-    await show_payment_instructions(message, {
-        "id": pending_id, "total_price": total, "payment_status": "در انتظار رسید"
-    })
+    for key in ("full_name", "phone", "address", "gender"):
+        context.user_data.pop(key, None)
+    await show_payment_instructions(message, result["pending"])
     return ConversationHandler.END
 
 
@@ -2857,49 +2860,103 @@ async def mark_admin_message(q, suffix_html):
         logger.warning(f"Could not update admin payment message: {e}")
 
 
+def _review_payment_db(pending_id, action, admin_id):
+    """Atomically lock and review a pending payment; prevents double order creation."""
+    conn = get_conn()
+    try:
+        with conn.transaction():
+            pending = conn.execute(
+                "SELECT * FROM pending_payments WHERE id=%s AND platform='telegram' FOR UPDATE",
+                (pending_id,),
+            ).fetchone()
+            if not pending:
+                return {"status": "not_found"}
+            if pending["payment_status"] != "در انتظار بررسی":
+                return {"status": "already_reviewed"}
+
+            now = iran_now_naive().strftime("%Y-%m-%d %H:%M")
+            loyalty_customer_id = ensure_platform_account(
+                conn, "telegram", pending["user_id"], pending.get("full_name")
+            )
+            conn.execute(
+                "UPDATE pending_payments SET platform='telegram',loyalty_customer_id=%s WHERE id=%s",
+                (loyalty_customer_id, pending_id),
+            )
+            if action == "reject":
+                conn.execute(
+                    "UPDATE pending_payments SET payment_status='رد شد', reviewed_at=%s, admin_id=%s WHERE id=%s",
+                    (now, admin_id, pending_id),
+                )
+                return {"status": "rejected", "pending": dict(pending)}
+
+            cur = conn.execute(
+                """INSERT INTO orders
+                    (user_id, full_name, phone, address, items_summary, total_price, status,
+                     created_at, finalized_at, payment_status, transaction_ref, platform, loyalty_customer_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, 'در انتظار بررسی', %s, %s, 'تأیید شده', %s, 'telegram', %s)
+                    RETURNING id""",
+                (pending["user_id"], pending["full_name"], pending["phone"], pending["address"],
+                 pending["items_summary"], pending["total_price"], now, now,
+                 f"CARD-TRANSFER-{pending_id}", loyalty_customer_id),
+            )
+            order_id = cur.fetchone()["id"]
+            conn.execute("DELETE FROM cart_items WHERE user_id=%s", (pending["user_id"],))
+            conn.execute(
+                """UPDATE pending_payments
+                   SET payment_status='تأیید شده', reviewed_at=%s, admin_id=%s, order_id=%s WHERE id=%s""",
+                (now, admin_id, order_id, pending_id),
+            )
+            return {"status": "approved", "pending": dict(pending), "order_id": order_id}
+    finally:
+        conn.close()
+
+
 async def payment_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
-        await q.answer("دسترسی نداری.", show_alert=True); return
+        await q.answer("دسترسی نداری.", show_alert=True)
+        return
     parts = q.data.split(":")
-    pid = int(parts[2]); action = parts[1]
-    conn = get_conn()
-    pending = conn.execute("SELECT * FROM pending_payments WHERE id=%s AND platform='telegram'", (pid,)).fetchone()
-    if not pending:
-        conn.close(); await q.answer("پرداخت پیدا نشد.", show_alert=True); return
-    if pending['payment_status'] not in ('در انتظار بررسی',):
-        conn.close(); await q.answer("این پرداخت قبلاً بررسی شده است.", show_alert=True); return
-    now = iran_now_naive().strftime("%Y-%m-%d %H:%M")
-    with conn.transaction():
-        loyalty_customer_id = ensure_platform_account(conn, "telegram", pending["user_id"], pending.get("full_name"))
-        conn.execute("UPDATE pending_payments SET platform='telegram',loyalty_customer_id=%s WHERE id=%s", (loyalty_customer_id, pid))
-    if action == 'reject':
-        conn.execute("UPDATE pending_payments SET payment_status='رد شد', reviewed_at=%s, admin_id=%s WHERE id=%s", (now, q.from_user.id, pid))
-        conn.commit(); conn.close()
+    pid = int(parts[2])
+    action = parts[1]
+    result = await asyncio.to_thread(_review_payment_db, pid, action, q.from_user.id)
+
+    if result["status"] == "not_found":
+        await q.answer("پرداخت پیدا نشد.", show_alert=True)
+        return
+    if result["status"] == "already_reviewed":
+        await q.answer("این پرداخت قبلاً بررسی شده است.", show_alert=True)
+        return
+
+    pending = result["pending"]
+    if result["status"] == "rejected":
         await q.answer("پرداخت رد شد.")
-        try: await context.bot.send_message(pending['user_id'], "❌ رسید پرداخت شما تأیید نشد. سفارش ثبت نشد. لطفاً با پشتیبانی تماس بگیرید.")
-        except Exception: pass
+        try:
+            await context.bot.send_message(pending["user_id"],
+                "❌ رسید پرداخت شما تأیید نشد. سفارش ثبت نشد. لطفاً با پشتیبانی تماس بگیرید.")
+        except Exception:
+            pass
         await mark_admin_message(q, "\n\n❌ <b>پرداخت رد شد</b>")
         return
-    # approve: only here is the real order inserted and cart cleared
-    cur = conn.execute("""INSERT INTO orders
-        (user_id, full_name, phone, address, items_summary, total_price, status, created_at, finalized_at, payment_status, transaction_ref, platform, loyalty_customer_id)
-        VALUES (%s, %s, %s, %s, %s, %s, 'در انتظار بررسی', %s, %s, 'تأیید شده', %s, 'telegram', %s)
-        RETURNING id""",
-        (pending['user_id'], pending['full_name'], pending['phone'], pending['address'], pending['items_summary'], pending['total_price'], now, now, f"CARD-TRANSFER-{pid}", loyalty_customer_id))
-    order_id = cur.fetchone()["id"]
-    conn.execute("DELETE FROM cart_items WHERE user_id=%s", (pending['user_id'],))
-    conn.execute("UPDATE pending_payments SET payment_status='تأیید شده', reviewed_at=%s, admin_id=%s, order_id=%s WHERE id=%s", (now, q.from_user.id, order_id, pid))
-    conn.commit(); conn.close()
+
+    order_id = result["order_id"]
     await q.answer(f"پرداخت تأیید شد؛ سفارش #{order_id} ثبت شد.")
     await mark_admin_message(q, f"\n\n✅ <b>پرداخت تأیید شد — سفارش #{order_id} ثبت شد</b>")
     try:
-        await context.bot.send_message(pending['user_id'], f"✅ پرداخت شما تأیید شد و درخواست خرید در صف بررسی قرار گرفت.\n🆔 شناسه درخواست: #{order_id}\nشماره سفارش پس از تخصیص مدیر برای شما ارسال می‌شود.")
-    except Exception: pass
+        await context.bot.send_message(pending["user_id"],
+            f"✅ پرداخت شما تأیید شد و درخواست خرید در صف بررسی قرار گرفت.\n🆔 شناسه درخواست: #{order_id}\nشماره سفارش پس از تخصیص مدیر برای شما ارسال می‌شود.")
+    except Exception:
+        pass
     for admin_id in ADMIN_IDS:
         try:
-            await context.bot.send_message(admin_id, f"🔔 <b>سفارش جدید #{order_id}</b>\n👤 {escape(pending['full_name'] or '-')}\n📞 {escape(pending['phone'] or '-')}\n📍 {escape(pending['address'] or '-')}\n\n🛍 {escape(pending['items_summary'] or '-')}\n\n💰 <b>{pending['total_price']:,} تومان</b>", parse_mode="HTML", reply_markup=order_status_keyboard(order_id, 'در انتظار بررسی'))
-        except Exception as e: logger.warning(f"Could not notify admin after payment {admin_id}: {e}")
+            await context.bot.send_message(
+                admin_id,
+                f"🔔 <b>سفارش جدید #{order_id}</b>\n👤 {escape(pending['full_name'] or '-')}\n📞 {escape(pending['phone'] or '-')}\n📍 {escape(pending['address'] or '-')}\n\n🛍 {escape(pending['items_summary'] or '-')}\n\n💰 <b>{pending['total_price']:,} تومان</b>",
+                parse_mode="HTML", reply_markup=order_status_keyboard(order_id, "در انتظار بررسی"),
+            )
+        except Exception as e:
+            logger.warning("Could not notify admin after payment %s: %s", admin_id, e)
+
 
 async def _wholesaler_admin_content(view="home"):
     with get_conn() as conn:
@@ -4192,7 +4249,9 @@ def channel_date_line(now):
 
 
 async def channel_build_text(kind, now):
-    message = escape(channel_pick_message(kind))
+    # channel_pick_message performs synchronous PostgreSQL I/O; never block the
+    # shared asyncio loop used by the webhook server.
+    message = escape(await asyncio.to_thread(channel_pick_message, kind))
     if kind == "morning":
         parts = ["☀️ <b>صبح بخیر!</b>", f"📅 {channel_date_line(now)}", "", message]
         weather, prices = await asyncio.gather(fetch_weather(), fetch_market_prices())
@@ -4241,7 +4300,7 @@ async def channel_post(bot, kind, force=False):
             if not force:
                 if _channel_done.get(kind) == today:
                     return True, "قبلاً ارسال شده"
-                if meta_get(date_key) == today:
+                if await asyncio.to_thread(meta_get, date_key) == today:
                     _channel_done[kind] = today
                     return True, "قبلاً ارسال شده"
 
@@ -4249,7 +4308,7 @@ async def channel_post(bot, kind, force=False):
             old_ids = {}
             for k in CHANNEL_KINDS:
                 try:
-                    old_ids[k] = meta_get(f"channel_{k}_msg")
+                    old_ids[k] = await asyncio.to_thread(meta_get, f"channel_{k}_msg")
                 except Exception:
                     old_ids[k] = None
 
@@ -4265,11 +4324,11 @@ async def channel_post(bot, kind, force=False):
                     logger.info(f"Old channel post {mid} was not deleted: {e}")
                 if k != kind:
                     try:
-                        meta_delete(f"channel_{k}_msg")
+                        await asyncio.to_thread(meta_delete, f"channel_{k}_msg")
                     except Exception:
                         pass
-            meta_set(f"channel_{kind}_msg", msg.message_id)
-            meta_set(date_key, today)
+            await asyncio.to_thread(meta_set, f"channel_{kind}_msg", msg.message_id)
+            await asyncio.to_thread(meta_set, date_key, today)
             _channel_done[kind] = today
             return True, "ارسال شد"
         except Exception as e:
@@ -4279,13 +4338,13 @@ async def channel_post(bot, kind, force=False):
 
 async def channel_tick(context: ContextTypes.DEFAULT_TYPE):
     """Runs every 30s. Posts at the scheduled time, or shortly after if the bot was asleep."""
-    if not CHANNEL_ID or not channel_posting_enabled():
+    if not CHANNEL_ID or not await asyncio.to_thread(channel_posting_enabled):
         return
     now = datetime.now(IRAN_TZ)
     today = now.strftime("%Y-%m-%d")
     now_min = now.hour * 60 + now.minute
     for kind in CHANNEL_KINDS:
-        sched = channel_schedule_min(kind)
+        sched = await asyncio.to_thread(channel_schedule_min, kind)
         if _channel_done.get(kind) == today:
             continue
         if not (sched <= now_min <= min(sched + CHANNEL_GRACE_MIN, 1439)):
@@ -4312,7 +4371,7 @@ async def channel_tick(context: ContextTypes.DEFAULT_TYPE):
                     pass
 
 
-def setup_channel_jobs(app):
+async def setup_channel_jobs(app):
     if not CHANNEL_ID:
         logger.info("CHANNEL_ID is not set; channel auto-posting is disabled.")
         return
@@ -4322,12 +4381,15 @@ def setup_channel_jobs(app):
             "Use python-telegram-bot[job-queue] in requirements.txt."
         )
         return
-    seed_channel_defaults()
+    await asyncio.to_thread(seed_channel_defaults)
+    morning_min, night_min = await asyncio.gather(
+        asyncio.to_thread(channel_schedule_min, "morning"),
+        asyncio.to_thread(channel_schedule_min, "night"),
+    )
     app.job_queue.run_repeating(channel_tick, interval=30, first=10, name="channel_tick")
     logger.info(
         "Channel auto-posting enabled: morning %02d:%02d, night %02d:%02d (Asia/Tehran)",
-        channel_schedule_min("morning") // 60, channel_schedule_min("morning") % 60,
-        channel_schedule_min("night") // 60, channel_schedule_min("night") % 60,
+        morning_min // 60, morning_min % 60, night_min // 60, night_min % 60,
     )
 
 
@@ -4621,9 +4683,12 @@ async def async_main():
         raise RuntimeError("BOT_TOKEN is not set. Add BOT_TOKEN to the Render environment variables.")
 
     # اتصال به Supabase و بررسی اسکیمای production.
-    init_db()
+    await asyncio.to_thread(init_db)
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    # Bound the in-memory queue. If it fills, webhook requests receive HTTP 503
+    # so Telegram can retry rather than silently accepting unprocessable work.
+    update_queue = asyncio.Queue(maxsize=int(os.getenv("TELEGRAM_UPDATE_QUEUE_MAX", "1000")))
+    app = Application.builder().token(BOT_TOKEN).update_queue(update_queue).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("profile", show_customer_profile))
@@ -4702,7 +4767,7 @@ async def async_main():
                 logger.exception("Could not notify user about error")
     app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, admin_input))
-    setup_channel_jobs(app)
+    await setup_channel_jobs(app)
 
     hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
     if not hostname:
@@ -4716,10 +4781,22 @@ async def async_main():
         logger.warning("WEBHOOK_SECRET is not set; anyone who knows the webhook URL can send fake updates.")
 
     async def health_handler(request):
-        return web.Response(text="Bot is running", status=200, content_type="text/plain")
+        # Readiness means the PTB application has completed startup. This is
+        # intentionally lightweight and does not make a network call to Telegram.
+        ready = bool(app.running and app.bot is not None)
+        queue_size = app.update_queue.qsize()
+        queue_limit = app.update_queue.maxsize
+        if not ready:
+            return web.Response(text="NOT_READY", status=503, content_type="text/plain")
+        if queue_limit and queue_size >= queue_limit:
+            return web.Response(text="QUEUE_FULL", status=503, content_type="text/plain")
+        return web.Response(text="Bot is ready", status=200, content_type="text/plain")
+
+    async def live_handler(request):
+        return web.Response(text="LIVE", status=200, content_type="text/plain")
 
     async def webhook_handler(request):
-        # اگر WEBHOOK_SECRET تنظیم شده باشد، Telegram باید همین secret را بفرستد.
+        # Telegram sends this header when WEBHOOK_SECRET is configured.
         if webhook_secret:
             received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
             if received != webhook_secret:
@@ -4728,16 +4805,26 @@ async def async_main():
         try:
             data = await request.json()
             update = Update.de_json(data, app.bot)
-            await app.update_queue.put(update)
+            # put_nowait avoids holding an HTTP request open while the consumer
+            # catches up. QueueFull returns 503 so Telegram can retry the update.
+            app.update_queue.put_nowait(update)
             return web.Response(text="OK", status=200)
-        except Exception as e:
-            logger.exception("Webhook request failed: %s", e)
+        except asyncio.QueueFull:
+            logger.error("Telegram update queue is full; asking Telegram to retry.")
+            return web.Response(text="Temporarily unavailable", status=503)
+        except (ValueError, TypeError):
+            logger.warning("Rejected malformed Telegram webhook payload.")
             return web.Response(text="Bad Request", status=400)
+        except Exception:
+            logger.exception("Webhook request failed.")
+            return web.Response(text="Internal Server Error", status=500)
 
     web_app = web.Application()
     # aiohttp automatically handles HEAD for GET routes; adding a separate
     # HEAD route would cause a duplicate-route RuntimeError.
     web_app.router.add_get("/health", health_handler)
+    web_app.router.add_get("/health/ready", health_handler)
+    web_app.router.add_get("/health/live", live_handler)
     web_app.router.add_post(f"/{webhook_path}", webhook_handler)
     # --- Torob feed: صفحه‌های ساده برای ترب (در صورت خطا، ربات بدون تغییر کار می‌کند) ---
     try:
@@ -4747,29 +4834,46 @@ async def async_main():
         logger.exception("Torob feed routes could not be registered")
 
     runner = web.AppRunner(web_app)
-    await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
-
-    await app.initialize()
-    await app.start()
-    await app.bot.set_webhook(
-        url=webhook_url,
-        secret_token=webhook_secret or None,
-        drop_pending_updates=False,
-    )
-    await site.start()
-
-    logger.info("Bot is running with Telegram webhook: %s", webhook_url)
-    logger.info("HTTP server is listening on 0.0.0.0:%s", port)
-    logger.info("Health endpoint: https://%s/health", hostname)
-
-    # Render باید پروسه را زنده نگه دارد.
+    runner_started = False
+    app_initialized = False
+    app_started = False
     try:
+        await runner.setup()
+        runner_started = True
+        await app.initialize()
+        app_initialized = True
+        await app.start()
+        app_started = True
+        await app.bot.set_webhook(
+            url=webhook_url,
+            secret_token=webhook_secret or None,
+            drop_pending_updates=False,
+        )
+        await site.start()
+
+        logger.info("Telegram webhook configured successfully (URL redacted).")
+        logger.info("HTTP server is listening on 0.0.0.0:%s", port)
+        logger.info("Health endpoints: /health, /health/ready, /health/live")
         await asyncio.Event().wait()
     finally:
-        await runner.cleanup()
-        await app.stop()
-        await app.shutdown()
+        # Clean up only components that actually completed startup. This also
+        # makes supervised restarts safe after partial startup failures.
+        if runner_started:
+            try:
+                await runner.cleanup()
+            except Exception:
+                logger.exception("HTTP server cleanup failed.")
+        if app_started:
+            try:
+                await app.stop()
+            except Exception:
+                logger.exception("Telegram application stop failed.")
+        if app_initialized:
+            try:
+                await app.shutdown()
+            except Exception:
+                logger.exception("Telegram application shutdown failed.")
 
 
 def main():
