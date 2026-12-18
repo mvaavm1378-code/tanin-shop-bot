@@ -13,6 +13,7 @@ import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from sms_templates import TEMPLATE_IDS, enqueue_pattern_sms, queue_order_created_sms, queue_order_assigned_sms, queue_order_confirmed_sms
+from zibal_payment import get_payment_mode, set_payment_mode, create_zibal_link
 from customer_identity import (ensure_platform_account, get_profile, get_profile_for_platform,
     start_phone_verification, verify_phone_code, save_profile_field, request_wholesaler,
     approve_wholesaler_request, reject_wholesaler_request, add_wholesaler_by_phone,
@@ -259,11 +260,14 @@ def checkout_keyboard():
     return {"inline_keyboard": [[{"text": "✅ ادامه ثبت سفارش", "callback_data": "checkout:start"}]]}
 
 
-def payment_keyboard(pid, card_number=None):
+def payment_keyboard(pid, card_number=None, online_url=None):
     rows = [[{"text": "👛 پرداخت کامل با کیف پول", "callback_data": f"pay:wallet:{pid}"}]]
+    if online_url:
+        rows.append([{"text": "⚡ پرداخت آنلاین با زیبال", "url": online_url}])
+        rows.append([{"text": "🔄 بررسی وضعیت پرداخت", "callback_data": f"pay:status:{pid}"}])
     if card_number:
         rows.append([{"text": "📋 نمایش شماره کارت برای کپی", "callback_data": f"pay:card:{pid}"}])
-    rows.append([{"text": "📤 راهنمای ارسال رسید", "callback_data": f"pay:receipt:{pid}"}])
+        rows.append([{"text": "📤 راهنمای ارسال رسید", "callback_data": f"pay:receipt:{pid}"}])
     return {"inline_keyboard": rows}
 
 
@@ -853,9 +857,11 @@ def db_create_pending(uid, full_name, phone, gender, address, username):
         summary = "\n".join(f"{r['name']}" + (f" ({r['pack_info']})" if r["pack_info"] else "") + f" × {r['qty']}" for r in rows)
         pending = conn.execute("""SELECT * FROM pending_payments WHERE user_id=%s AND platform='bale'
             AND payment_status IN ('در انتظار رسید','در انتظار بررسی') ORDER BY id DESC LIMIT 1""", (uid,)).fetchone()
-        if pending and pending["payment_status"] == "در انتظار رسید":
+        if pending and pending["payment_status"] == "در انتظار رسید" and not pending.get("receipt_file_id") and (pending.get("zibal_status") or "not_started") not in ("requesting","initiated","paid"):
             conn.execute("""UPDATE pending_payments SET full_name=%s,phone=%s,address=%s,items_summary=%s,total_price=%s,
-                platform='bale',loyalty_customer_id=%s WHERE id=%s AND payment_status='در انتظار رسید'""", (full_name, phone, address, summary, total, loyalty_customer_id, pending["id"]))
+                platform='bale',loyalty_customer_id=%s WHERE id=%s AND payment_status='در انتظار رسید'
+                  AND receipt_file_id IS NULL
+                  AND COALESCE(zibal_status,'not_started') NOT IN ('requesting','initiated','paid')""", (full_name, phone, address, summary, total, loyalty_customer_id, pending["id"]))
             pending = dict(pending)
             pending.update(full_name=full_name, phone=phone, address=address, items_summary=summary, total_price=total)
         elif not pending:
@@ -870,7 +876,10 @@ def db_create_pending(uid, full_name, phone, gender, address, username):
 
 def db_record_receipt(uid, file_id):
     with get_conn() as conn:
-        pending = conn.execute("""SELECT * FROM pending_payments WHERE user_id=%s AND platform='bale' AND payment_status='در انتظار رسید'
+        pending = conn.execute("""SELECT * FROM pending_payments
+            WHERE user_id=%s AND platform='bale' AND payment_status='در انتظار رسید'
+              AND receipt_file_id IS NULL
+              AND COALESCE(zibal_status,'not_started') NOT IN ('requesting','initiated','paid')
             ORDER BY id DESC LIMIT 1""", (uid,)).fetchone()
         if not pending:
             return None
@@ -1384,7 +1393,7 @@ def db_review_payment(pid, admin_id, approve):
             pending = conn.execute(
                 "SELECT * FROM pending_payments WHERE id=%s AND platform='bale' FOR UPDATE", (pid,)
             ).fetchone()
-            if not pending or pending["payment_status"] != "در انتظار بررسی":
+            if not pending or pending["payment_status"] != "در انتظار بررسی" or (pending.get("zibal_status") or "") in ("requesting","initiated","paid"):
                 return None, "already"
             if not approve:
                 conn.execute(
@@ -1627,20 +1636,60 @@ async def start_checkout(api, chat_id, uid):
 
 
 async def send_payment_instructions(api, chat_id, pending, bank):
-    if not bank or not any(bank.get(k) for k in ("bank_name", "owner_name", "card_number", "account_number", "iban")):
+    pid = int(pending["id"])
+    if pending.get("payment_status") == "در انتظار بررسی":
+        await api.send(chat_id, "🟡 رسید کارت‌به‌کارت قبلی شما در حال بررسی است. لطفاً تا اعلام نتیجه منتظر بمان.", main_keyboard())
+        return
+    if (pending.get("zibal_status") or "") == "paid" or pending.get("order_id"):
+        await api.send(chat_id, f"✅ این درخواست قبلاً پرداخت شده است. شناسه سفارش: #{pending.get('order_id') or 'ثبت‌شده'}", main_keyboard())
+        return
+
+    online_url = None
+    mode = "card_transfer"
+    try:
+        with get_conn() as conn:
+            mode = get_payment_mode(conn)
+            if mode in ("both", "zibal") or (pending.get("zibal_status") or "") in ("requesting", "initiated"):
+                online_url = create_zibal_link(conn, pending, "bale", pending["user_id"])
+    except Exception:
+        log.exception("Could not create Zibal payment link for Bale pending #%s", pid)
+
+    card_available = bool(bank and any(bank.get(k) for k in ("bank_name", "owner_name", "card_number", "account_number", "iban")))
+    online_in_progress = (pending.get("zibal_status") or "") in ("requesting", "initiated")
+    show_card = mode in ("both", "card_transfer") and card_available and not online_in_progress
+
+    if mode == "disabled" and not online_in_progress:
         await api.send(
             chat_id,
-            "⚠️ اطلاعات حساب بانکی تنظیم نشده است. اگر سقف مدیر و موجودی کیف پول کل مبلغ را پوشش دهد، می‌توانی با کیف پول پرداخت کنی.",
-            payment_keyboard(pending["id"]),
+            "⛔ پرداخت بانکی فعلاً توسط مدیریت غیرفعال شده است. اگر موجودی کیف پول کافی داری، می‌توانی از گزینه پرداخت با کیف پول استفاده کنی.",
+            payment_keyboard(pid),
         )
         return
-    def val(k): return escape(str(bank.get(k) or "-"))
-    text = ("💳 <b>پرداخت کارت‌به‌کارت</b>\n\n"
-            f"شماره سفارش موقت: <b>#{pending['id']}</b>\n💰 مبلغ قابل پرداخت: <b>{int(pending['total_price']):,} تومان</b>\n\n"
-            f"🏦 بانک: <b>{val('bank_name')}</b>\n👤 به نام: <b>{val('owner_name')}</b>\n"
-            f"💳 شماره کارت: <code>{val('card_number')}</code>\n🏦 شماره حساب: <code>{val('account_number')}</code>\n🔹 شبا: <code>{val('iban')}</code>\n\n"
-            "پس از واریز، عکس رسید را همین‌جا ارسال کن. تا تأیید مدیر، سفارش نهایی نمی‌شود.")
-    await api.send(chat_id, text, payment_keyboard(pending["id"], bank.get("card_number")))
+
+    lines = [f"🧾 <b>درخواست پرداخت #{pid}</b>", f"💰 مبلغ قابل پرداخت: <b>{int(pending['total_price']):,} تومان</b>"]
+    if online_url:
+        lines += ["", "⚡ پرداخت آنلاین امن از طریق زیبال در دسترس است."]
+    if online_in_progress:
+        lines += ["", "⏳ برای این درخواست یک تراکنش زیبال شروع شده است. لطفاً همان پرداخت را تکمیل کن."]
+    if show_card:
+        def val(k): return escape(str(bank.get(k) or "-"))
+        lines += [
+            "", "💳 <b>پرداخت کارت‌به‌کارت</b>",
+            f"🏦 بانک: <b>{val('bank_name')}</b>",
+            f"👤 به نام: <b>{val('owner_name')}</b>",
+            f"💳 شماره کارت: <code>{val('card_number')}</code>",
+            f"🏦 شماره حساب: <code>{val('account_number')}</code>",
+            f"🔹 شبا: <code>{val('iban')}</code>",
+            "پس از واریز، تصویر رسید را همین‌جا ارسال کن. سفارش پس از تأیید مدیر نهایی می‌شود."
+        ]
+    if not online_url and not show_card and not online_in_progress:
+        await api.send(chat_id, "⚠️ در حال حاضر روش پرداخت بانکی فعالی وجود ندارد. لطفاً با پشتیبانی تماس بگیر.", payment_keyboard(pid))
+        return
+    await api.send(
+        chat_id,
+        "\\n".join(lines),
+        payment_keyboard(pid, bank.get("card_number") if show_card else None, online_url),
+    )
 
 
 async def ask_bale_address(api, chat_id, uid):
@@ -2271,18 +2320,32 @@ async def show_admin_product(api, chat_id, pid, mid=None, quick=False, price_qui
 
 
 async def show_admin_banks(api, chat_id, mid=None):
-    with get_conn() as conn: rows=conn.execute("SELECT * FROM bank_accounts ORDER BY active DESC,id DESC LIMIT 30").fetchall()
-    lines=["💳 <b>مدیریت حساب‌های بانکی</b>",""]
-    buttons=[[{"text":"➕ افزودن حساب بانکی","callback_data":"adm:bank_add"}]]
-    for r in rows:
-        lines.append(f"#{r['id']} · {escape(str(r['bank_name'] or '-'))} · {'🟢 فعال' if r['active'] else '⚪ غیرفعال'}")
-        buttons.append([{"text":f"#{r['id']} · {str(r['bank_name'] or '-')[:25]} {'🟢' if r['active'] else '⚪'}","callback_data":f"adm:bank:{r['id']}"}])
-    if not rows: lines.append("حساب بانکی ثبت نشده است.")
+    with get_conn() as conn:
+        rows=conn.execute("SELECT * FROM bank_accounts ORDER BY active DESC,id DESC LIMIT 30").fetchall()
+        mode=get_payment_mode(conn)
+    labels={"both":"هر دو روش (زیبال + کارت‌به‌کارت)","zibal":"فقط زیبال","card_transfer":"فقط کارت‌به‌کارت","disabled":"پرداخت بانکی غیرفعال"}
+    lines=["💳 <b>مدیریت روش‌های پرداخت</b>","",f"روش فعال فعلی: <b>{labels.get(mode,mode)}</b>",
+           "این تنظیم به‌صورت مشترک روی سایت، تلگرام و بله اعمال می‌شود.","","<b>انتخاب روش پرداخت:</b>"]
+    buttons=[
+        [{"text":"🟢 هر دو روش","callback_data":"adm:paymentmode:both"}],
+        [{"text":"⚡ فقط زیبال","callback_data":"adm:paymentmode:zibal"}],
+        [{"text":"💳 فقط کارت‌به‌کارت","callback_data":"adm:paymentmode:card_transfer"}],
+        [{"text":"⛔ غیرفعال‌کردن پرداخت بانکی","callback_data":"adm:paymentmode:disabled"}],
+        [{"text":"➕ افزودن حساب بانکی","callback_data":"adm:bank_add"}],
+    ]
+    if rows:
+        lines += ["","<b>حساب‌های بانکی:</b>"]
+        for r in rows:
+            lines.append(f"#{r['id']} · {escape(str(r['bank_name'] or '-'))} · {'🟢 فعال' if r['active'] else '⚪ غیرفعال'}")
+            buttons.append([{"text":f"#{r['id']} · {str(r['bank_name'] or '-')[:25]} {'🟢' if r['active'] else '⚪'}","callback_data":f"adm:bank:{r['id']}"}])
+    else:
+        lines.append("حساب بانکی ثبت نشده است.")
     buttons.append([{"text":"🔙 پنل اصلی","callback_data":"adm:home"}])
+    markup={"inline_keyboard":buttons}
     if mid:
-        try: await api.edit(chat_id,mid,"\n".join(lines),{"inline_keyboard":buttons}); return
+        try: await api.edit(chat_id,mid,"\\n".join(lines),markup); return
         except Exception: pass
-    await api.send(chat_id,"\n".join(lines),{"inline_keyboard":buttons})
+    await api.send(chat_id,"\\n".join(lines),markup)
 
 
 async def show_admin_bank(api, chat_id, aid, mid=None):
@@ -2847,6 +2910,18 @@ async def on_callback(api, cb):
             action = data.split(":")
             section = action[1] if len(action) > 1 else "home"
             await api.answer(cbid)
+            if section == "paymentmode" and len(action)==3:
+                mode=action[2]
+                try:
+                    with get_conn() as conn:
+                        with conn.transaction():
+                            set_payment_mode(conn,mode)
+                    await api.send(chat_id,"✅ روش پرداخت مشترک برای سایت، تلگرام و بله ذخیره شد.")
+                except Exception:
+                    log.exception("Could not update global Bale payment mode")
+                    await api.send(chat_id,"⚠️ ذخیره تنظیمات پرداخت ناموفق بود.")
+                await show_admin_banks(api,chat_id,mid)
+                return
             if section == "wholesalers":
                 view=action[2] if len(action)>2 else "home"
                 await show_wholesaler_admin_bale(api,chat_id,view,mid)
@@ -3546,6 +3621,41 @@ async def on_callback(api, cb):
                 await api.send(chat_id, "اطلاعات ذخیره‌شده:", await asyncio.to_thread(saved_keyboard, uid, data_type, data_type))
             else:
                 await api.answer(cbid)
+        elif data.startswith("pay:status:"):
+            parts=data.split(":")
+            try: pid=int(parts[2])
+            except (IndexError,ValueError):
+                await api.answer(cbid,"شناسه پرداخت نامعتبر است.",True); return
+            with get_conn() as conn:
+                row=conn.execute("""SELECT id,user_id,order_id,payment_status,zibal_status
+                    FROM pending_payments WHERE id=%s AND platform='bale'""",(pid,)).fetchone()
+            if not row or int(row["user_id"])!=int(uid):
+                await api.answer(cbid,"این درخواست برای حساب شما نیست.",True); return
+            await api.answer(cbid)
+            if row["zibal_status"]=="paid" and row["order_id"]:
+                await api.send(chat_id,f"✅ پرداخت تأیید شد. سفارش شما با شناسه #{row['order_id']} ثبت شده است.",main_keyboard(uid))
+            elif row["zibal_status"] == "initiated":
+                with get_conn() as conn:
+                    link=create_zibal_link(conn,{"id":pid},"bale",uid)
+                await api.send(chat_id,"برای ادامه یا بازکردن دوباره درگاه، از لینک زیر استفاده کن.",
+                               payment_keyboard(pid,online_url=link))
+            elif row["zibal_status"] == "requesting":
+                await api.send(chat_id,"⏳ درخواست پرداخت در حال آماده‌سازی است. چند لحظه دیگر دوباره وضعیت را بررسی کن.")
+            elif row["payment_status"]=="در انتظار بررسی":
+                await api.send(chat_id,"🟡 رسید کارت‌به‌کارت شما در انتظار بررسی مدیر است.")
+            elif row["zibal_status"]=="failed":
+                with get_conn() as conn:
+                    mode=get_payment_mode(conn)
+                    if mode in ("both","zibal"):
+                        link=create_zibal_link(conn,row,"bale",uid)
+                    else:
+                        link=None
+                if link:
+                    await api.send(chat_id,"پرداخت قبلی تکمیل نشد. از لینک جدید برای تلاش دوباره استفاده کن.",payment_keyboard(pid,online_url=link))
+                else:
+                    await api.send(chat_id,"پرداخت آنلاین تکمیل نشد؛ روش‌های پرداخت فعلی را در پیام قبلی بررسی کن.")
+            else:
+                await api.send(chat_id,"هنوز پرداختی برای این درخواست ثبت نشده است.")
         elif data.startswith("pay:wallet:"):
             parts=data.split(":")
             try: pid=int(parts[2])
