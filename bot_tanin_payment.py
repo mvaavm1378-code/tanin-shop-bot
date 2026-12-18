@@ -618,10 +618,34 @@ async def checkout_quantity_callback(update: Update, context: ContextTypes.DEFAU
         return ConversationHandler.END
 
     if action == "continue":
-        if await show_saved_step(q.message, context, "name"):
+        # Reuse the customer's latest saved details; only ask for missing fields.
+        saved_name = get_saved_data(user_id, "name")
+        saved_phone = get_saved_data(user_id, "phone")
+        saved_address = get_saved_data(user_id, "address")
+        if saved_name:
+            context.user_data["full_name"] = saved_name[0]["value"]
+        if saved_phone:
+            context.user_data["phone"] = saved_phone[0]["value"]
+        if saved_address:
+            context.user_data["address"] = saved_address[0]["value"]
+        if not saved_name:
+            await q.message.reply_text("لطفاً نام و نام خانوادگی‌ت رو بفرست:")
             return ASK_NAME
-        await q.message.reply_text("لطفاً نام و نام خانوادگی‌ت رو بفرست:")
-        return ASK_NAME
+        if not saved_phone:
+            await q.message.reply_text(
+                "📱 لطفاً شماره موبایل خودت رو با دکمه زیر از تلگرام ارسال کن:",
+                reply_markup=phone_keyboard(),
+            )
+            return ASK_PHONE
+        gender = get_known_gender(user_id, context.user_data.get("full_name"))
+        if not gender:
+            await q.message.reply_text("جنسیت خودت رو انتخاب کن:", reply_markup=gender_keyboard())
+            return ASK_GENDER
+        context.user_data["gender"] = gender
+        if not saved_address:
+            await q.message.reply_text("آدرس کامل برای ارسال رو بفرست:", reply_markup=address_input_keyboard())
+            return ASK_ADDRESS
+        return await create_pending_payment(q.message, context, q.from_user)
 
     if action == "noop":
         return ASK_QTY
@@ -1244,8 +1268,10 @@ async def handle_name_confirmation(update: Update, context: ContextTypes.DEFAULT
     else:
         save_saved_data(user_id, "name", full_name)
     context.user_data["full_name"] = full_name
-    if await show_saved_step(q.message, context, "phone"):
-        return ASK_PHONE
+    saved_phone = get_saved_data(user_id, "phone")
+    if saved_phone:
+        context.user_data["phone"] = saved_phone[0]["value"]
+        return await proceed_after_phone(q.message, context, user_id)
     await q.message.reply_text(
         "📱 لطفاً شماره موبایل خودت رو با دکمه زیر از تلگرام ارسال کن:\n\n"
         "شماره باید متعلق به همین حساب تلگرام باشد.",
@@ -1416,10 +1442,11 @@ def set_known_gender(user_id, full_name, gender):
 
 async def go_to_address_step(message, context, user_id, ack_text):
     """رفتن به مرحله آدرس؛ کیبورد قبلی (مرد/زن یا شماره موبایل) هم جمع می‌شود."""
-    if get_saved_data(user_id, "address"):
-        await message.reply_text(ack_text, reply_markup=ReplyKeyboardRemove())
-        await show_saved_step(message, context, "address")
-        return ASK_ADDRESS
+    saved_address = get_saved_data(user_id, "address")
+    if saved_address:
+        context.user_data["address"] = saved_address[0]["value"]
+        await message.reply_text(ack_text or "✅ از آدرس ذخیره‌شده استفاده می‌شود.", reply_markup=ReplyKeyboardRemove())
+        return await create_pending_payment(message, context)
     await message.reply_text("آدرس کامل برای ارسال رو بفرست:", reply_markup=address_input_keyboard())
     return ASK_ADDRESS
 
