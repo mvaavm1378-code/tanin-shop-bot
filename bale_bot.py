@@ -1695,8 +1695,24 @@ async def send_payment_instructions(api, chat_id, pending, bank):
 async def ask_bale_address(api, chat_id, uid):
     saved = await asyncio.to_thread(db_saved_data, uid, "address")
     if saved:
-        await api.send(chat_id, "📍 آدرس ارسال را انتخاب کن یا آدرس جدید وارد کن:", await asyncio.to_thread(saved_keyboard, uid, "address", "address"))
+        state=restore_checkout(uid)
+        state["address"]=str(saved[0]["value"])
+        try:
+            with get_conn() as conn:
+                user_row=conn.execute("SELECT username FROM customers WHERE user_id=%s",(uid,)).fetchone()
+            saved_username=(user_row or {}).get("username") or ""
+            pending, bank = await asyncio.to_thread(
+                db_create_pending,uid,state["full_name"],state["phone"],state["gender"],state["address"],saved_username
+            )
+        except Exception:
+            log.exception("Could not create pending payment for Bale user %s",uid)
+            await api.send(chat_id,"⚠️ ثبت سفارش انجام نشد؛ لطفاً کمی بعد دوباره تلاش کن.",main_keyboard()); CHECKOUT.pop(uid,None); return
+        CHECKOUT.pop(uid,None)
+        await api.send(chat_id,"✅ از اطلاعات ذخیره‌شده پروفایل استفاده شد.")
+        await send_payment_instructions(api,chat_id,pending,bank)
     else:
+        state=restore_checkout(uid)
+        state["step"]="address"
         await api.send(chat_id, "📍 آدرس کامل پستی، شهر و کدپستی را وارد کن.")
 
 
@@ -3396,11 +3412,38 @@ async def on_callback(api, cb):
             if action=="refresh": await show_checkout_quantities(api,chat_id,uid); return
             if action=="continue":
                 state=CHECKOUT.get(uid) or PersistentState(uid,{})
-                state["step"]="name"
-                saved=await asyncio.to_thread(db_saved_data,uid,"name")
-                if saved:
-                    await api.send(chat_id,"👤 نام و نام خانوادگی را انتخاب کن یا نام جدید وارد کن:",await asyncio.to_thread(saved_keyboard,uid,"name","name"))
-                else: await api.send(chat_id,"👤 نام و نام خانوادگی را وارد کن:")
+                saved_name=await asyncio.to_thread(db_saved_data,uid,"name")
+                saved_phone=await asyncio.to_thread(db_saved_data,uid,"phone")
+                saved_address=await asyncio.to_thread(db_saved_data,uid,"address")
+                if saved_name: state["full_name"]=str(saved_name[0]["value"])
+                if saved_phone: state["phone"]=str(saved_phone[0]["value"])
+                if saved_address: state["address"]=str(saved_address[0]["value"])
+                if not saved_name:
+                    state["step"]="name"
+                    await api.send(chat_id,"👤 نام و نام خانوادگی را وارد کن:")
+                    return
+                if not saved_phone:
+                    state["step"]="phone"
+                    await api.send(chat_id,"📱 شماره موبایل ایرانی را وارد کن (مثال: 09123456789).")
+                    return
+                known=await asyncio.to_thread(get_known_gender,uid,state.get("full_name",""))
+                if not known:
+                    state["step"]="gender"
+                    await api.send(chat_id,"جنسیت را انتخاب کن:",{"inline_keyboard":[[{"text":"مرد","callback_data":"checkoutgender:مرد"},{"text":"زن","callback_data":"checkoutgender:زن"}]]})
+                    return
+                state["gender"]=known
+                if not saved_address:
+                    state["step"]="address"
+                    await api.send(chat_id,"📍 آدرس کامل پستی، شهر و کدپستی را وارد کن.")
+                    return
+                try:
+                    pending, bank = await asyncio.to_thread(db_create_pending,uid,state["full_name"],state["phone"],state["gender"],state["address"],(msg.get("from") or {}).get("username",""))
+                except Exception:
+                    log.exception("Could not create pending payment for Bale user %s",uid)
+                    await api.send(chat_id,"⚠️ ثبت سفارش انجام نشد؛ لطفاً کمی بعد دوباره تلاش کن.",main_keyboard()); CHECKOUT.pop(uid,None); return
+                CHECKOUT.pop(uid,None)
+                await api.send(chat_id,"✅ از اطلاعات ذخیره‌شده پروفایل استفاده شد.")
+                await send_payment_instructions(api,chat_id,pending,bank)
                 return
         if data.startswith("nameconfirm:"):
             await api.answer(cbid)
@@ -3412,8 +3455,17 @@ async def on_callback(api, cb):
                 state["step"]="name"; await api.send(chat_id,"نام و نام خانوادگی صحیح را وارد کن:"); return
             state["step"]="phone"
             saved=await asyncio.to_thread(db_saved_data,uid,"phone")
-            if saved: await api.send(chat_id,"📱 شماره موبایل را انتخاب کن یا شماره جدید وارد کن:",await asyncio.to_thread(saved_keyboard,uid,"phone","phone"))
-            else: await api.send(chat_id,"📱 شماره موبایل ایرانی را وارد کن (مثال: 09123456789).")
+            if saved:
+                state["phone"]=str(saved[0]["value"])
+                known=await asyncio.to_thread(get_known_gender,uid,state.get("full_name",""))
+                if known:
+                    state["gender"]=known; state["step"]="address"
+                    await ask_bale_address(api,chat_id,uid)
+                else:
+                    state["step"]="gender"
+                    await api.send(chat_id,"جنسیت را انتخاب کن:",{"inline_keyboard":[[{"text":"مرد","callback_data":"checkoutgender:مرد"},{"text":"زن","callback_data":"checkoutgender:زن"}]]})
+            else:
+                await api.send(chat_id,"📱 شماره موبایل ایرانی را وارد کن (مثال: 09123456789).")
             return
         if data.startswith("checkoutgender:"):
             gender=data.split(":",1)[1]
